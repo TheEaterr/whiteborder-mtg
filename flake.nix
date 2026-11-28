@@ -23,6 +23,7 @@
             ps.pillow
             ps.numpy
             ps.reportlab
+            ps.cairosvg
           ]);
           # both scripts in one store dir so deck_to_pdf.py can import
           # negate_border.py when run via the nix store wrappers
@@ -65,6 +66,7 @@
               ps.pillow
               ps.numpy
               ps.reportlab
+              ps.cairosvg
             ]))
           ];
           shellHook = ''

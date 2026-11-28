@@ -37,6 +37,19 @@ fronts, page 2 = their backs, ...), so each page pair shares one sheet.
 --x-offset MM / --y-offset MM shift the back pages horizontally / vertically
 relative to the fronts to compensate for imperfect double-sided printing.
 
+The first slot (top-left) of page 1 is always a decklist card (65 x 95 mm,
+slightly bigger than the cards: its bottom-right corner sits on the slot's,
+so it overhangs into the left/top page margins only and never overlaps the
+other cards; the trimline crosses follow its own corners): its border takes the
+deck's colors from the deck list's "Colors" field - one color = solid border
+of that color, two colors = left/right split with a blend in the middle, three
+or more = gold. Its background carries a filigrane of the mana symbol (mono),
+Ravnica guild symbol (two colors), wedge/clan or shard symbol (three colors)
+or the five-color ring (4+), on a white panel listing the deck title, the
+deck and the sideboard in dark gold / charcoal text. With --backs, the back of
+the decklist card (at the mirrored slot of the first back page) is the art
+(no border) of the first card of the deck.
+
 Usage:
     deck_to_pdf.py DECKLIST [-o out.pdf] [--page a4|letter] [--gap MM] [--backs]
                                  [--x-offset MM] [--y-offset MM] [--related]
@@ -47,6 +60,8 @@ nix develop --command python3 deck_to_pdf.py deck.txt -o deck.pdf)
 """
 
 import argparse
+import io
+import os
 import re
 import shutil
 import sys
@@ -57,6 +72,7 @@ from types import SimpleNamespace
 from PIL import Image
 from reportlab.lib.pagesizes import A4, letter
 from reportlab.lib.units import mm
+from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas as pdfcanvas
 
 import negate_border as nb
@@ -67,32 +83,344 @@ CARD_W, CARD_H = 63.0 * mm, 88.0 * mm
 COLS, ROWS = 3, 3                       # 9 cards per page
 PAGE_SIZES = {"a4": A4, "letter": letter}
 
-SECTION_RE = re.compile(r"^(deck|sideboard|commander|companion)$", re.IGNORECASE)
+# the decklist card is slightly bigger than a real card
+DECKLIST_W, DECKLIST_H = 65.0 * mm, 95.0 * mm
+
+SECTION_RE = re.compile(r"^(about|deck|sideboard|commander|companion)$", re.IGNORECASE)
 CARD_RE = re.compile(r"^(\d+)\s+(.+?)\s*$")
 
 
+def _aggregate(pairs):
+    """Merge duplicate names (same list), keeping first-seen order."""
+    out, index = [], {}
+    for name, qty in pairs:
+        if name in index:
+            n, q = out[index[name]]
+            out[index[name]] = (n, q + qty)
+        else:
+            index[name] = len(out)
+            out.append((name, qty))
+    return out
+
+
 def parse_decklist(text):
-    """Parse an Arena export into (main, sideboard): ordered (name, qty)
-    lists. Section headers (Deck / Sideboard / Commander / Companion) switch
-    the target list - everything but the sideboard counts as main deck.
-    Unrecognized non-empty lines are returned as problems."""
+    """Parse an Arena export into (main, sideboard, problems, meta): ordered
+    (name, qty) lists (duplicates merged). Section headers (About / Deck /
+    Sideboard / Commander / Companion) switch the target list - everything but
+    the sideboard counts as main deck. The About block's "Name" / "Colors"
+    lines land in meta. Unrecognized non-empty lines are returned as
+    problems."""
     main, sideboard = [], []
     target = main
     problems = []
+    meta = {"name": None, "colors": ""}
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         m = SECTION_RE.match(line)
         if m:
-            target = sideboard if m.group(1).lower() == "sideboard" else main
+            sec = m.group(1).lower()
+            if sec != "about":
+                target = sideboard if sec == "sideboard" else main
+            continue
+        low = line.lower()
+        if low.startswith("name "):
+            meta["name"] = line[5:].strip()
+            continue
+        if low.startswith("colors "):
+            meta["colors"] = line[7:].strip()
             continue
         m = CARD_RE.match(line)
         if m and int(m.group(1)) >= 1:
             target.append((m.group(2), int(m.group(1))))
         else:
             problems.append(line)
-    return main, sideboard, problems
+    return _aggregate(main), _aggregate(sideboard), problems, meta
+
+
+# ------------------------------------------------------------ decklist card
+# mana colors (RGB 0..1) used for the decklist border
+MANA_COLORS = {"W": (0.95, 0.93, 0.84), "U": (0.10, 0.46, 0.72),
+               "B": (0.09, 0.08, 0.08), "R": (0.82, 0.14, 0.17),
+               "G": (0.05, 0.45, 0.25)}
+GOLD = (0.79, 0.62, 0.16)
+# two-color pair -> Ravnica guild, three-color set -> wedge (clan) or shard
+# (keys are the colors sorted alphabetically, like the lookup builds them)
+GUILD_OF = {"UW": "azorius", "BW": "orzhov", "BU": "dimir", "RU": "izzet",
+            "BR": "rakdos", "BG": "golgari", "RW": "boros", "GR": "gruul",
+            "GW": "selesnya", "GU": "simic"}
+CLAN_OF = {"BGW": "abzan", "RUW": "jeskai", "BGU": "sultai", "BRW": "mardu",
+           "GRU": "temur"}
+SHARD_OF = {"BUW": "esper", "GUW": "bant", "BRU": "grixis", "BGR": "jund",
+            "GRW": "naya"}
+MANA_SLUG = {"W": "w", "U": "u", "B": "b", "R": "r", "G": "g"}
+# mana / guild / clan / colorpie symbols, all from the same source so the
+# filigrane style is consistent; shards have no standalone SVG anywhere, so
+# they are composed from their three mana symbols in a triangle
+SYMBOL_BASE = "https://raw.githubusercontent.com/andrewgioia/mana/master/svg/{}.svg"
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+SYMBOL_CACHE_DIR = (_SCRIPT_DIR / "symbol_cache" if os.access(_SCRIPT_DIR, os.W_OK)
+                    else Path.cwd() / "symbol_cache")
+
+
+def parse_colors(s):
+    """The deck's colors from the deck list's Colors field, in written order."""
+    return [c for c in re.findall(r"[WUBRG]", (s or "").upper())]
+
+
+def decklist_symbol_spec(colors):
+    """(cache name, svg slug or None, colors to compose) for the deck's
+    colors: mana symbol (1 color), guild (2), clan/wedge or shard triangle
+    (3), five-color ring (4+)."""
+    if len(colors) == 1:
+        return "mana_" + colors[0], MANA_SLUG[colors[0]], None
+    if len(colors) == 2:
+        key = "".join(sorted(colors))
+        return "guild_" + GUILD_OF[key], "guild-" + GUILD_OF[key], None
+    if len(colors) == 3:
+        key = "".join(sorted(colors))
+        if key in CLAN_OF:
+            return "clan_" + CLAN_OF[key], "clan-" + CLAN_OF[key], None
+        if key in SHARD_OF:
+            return "shard_" + key, None, list(key)
+    return "colorpie", "watermark-colorpie", None
+
+
+def _svg_to_rgba(svg_bytes, size=512):
+    import cairosvg
+    png = cairosvg.svg2png(bytestring=svg_bytes, output_width=size,
+                          output_height=size)
+    return Image.open(io.BytesIO(png)).convert("RGBA")
+
+
+def load_symbol(name, slug, compose):
+    """RGBA image of a decklist symbol, downloaded once and cached in
+    symbol_cache/ (next to the script, or ./symbol_cache when read-only)."""
+    path = SYMBOL_CACHE_DIR / f"{name}.png"
+    if path.is_file():
+        img = Image.open(path)
+        img.load()
+        return img.convert("RGBA")
+    SYMBOL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    if compose:
+        size = 512
+        canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        s = int(size * 0.52)
+        spots = [(size // 2 - s // 2, int(size * 0.05)),
+                 (int(size * 0.05), int(size * 0.50)),
+                 (size - s - int(size * 0.05), int(size * 0.50))]
+        for color, (px, py) in zip(compose, spots):
+            m = load_symbol("mana_" + color, MANA_SLUG[color], None)
+            canvas.alpha_composite(m.resize((s, s), Image.LANCZOS), (px, py))
+        img = canvas
+    else:
+        img = _svg_to_rgba(nb.http_get(SYMBOL_BASE.format(slug)))
+    img.save(path)
+    return img
+
+
+def watermark(img, strength=0.14, recolor=True):
+    """Faint filigrane version of a symbol: alpha scaled down; monochrome
+    symbols are recolored to black (multicolor ones like the colorpie keep
+    their colors)."""
+    img = img.copy()
+    alpha = img.getchannel("A").point(lambda v: int(v * strength))
+    if recolor:
+        out = Image.new("RGBA", img.size, (0, 0, 0, 255))
+        out.putalpha(alpha)
+        return out
+    img.putalpha(alpha)
+    return img
+
+
+def card_art_url(card):
+    """art_crop image URI of a card (the artwork only, no border)."""
+    url = (card.get("image_uris") or {}).get("art_crop")
+    if not url:
+        for f in card.get("card_faces") or []:
+            url = (f.get("image_uris") or {}).get("art_crop")
+            if url:
+                break
+    return url
+
+
+def decklist_back(card, args):
+    """Cover-cropped art of the first deck card, as the decklist card's back
+    (downloaded once, cached in card_cache/ by art URL)."""
+    url = card_art_url(card) if card else None
+    if not url:
+        return None
+    cached = nb.load_cached_face(url, args)
+    if cached is not None:
+        img = cached[0]
+    else:
+        img = Image.open(io.BytesIO(nb.http_get(url))).convert("RGBA")
+        nb.save_cached_face(url, args, img, None)
+    w_px = 780
+    h_px = round(w_px * DECKLIST_H / DECKLIST_W)
+    scale = max(w_px / img.width, h_px / img.height)
+    img = img.resize((round(img.width * scale), round(img.height * scale)),
+                     Image.LANCZOS)
+    left, top = (img.width - w_px) // 2, (img.height - h_px) // 2
+    return img.crop((left, top, left + w_px, top + h_px)).convert("RGB")
+
+
+def _lerp(c1, c2, t):
+    return tuple(c1[i] + (c2[i] - c1[i]) * t for i in range(3))
+
+
+def _wrap(c, text, font, size, max_w):
+    """Greedy word wrap of text to max_w at (font, size); a single word wider
+    than max_w is hard-split. Returns a non-empty list of lines."""
+    lines, cur = [], ""
+    for word in text.split():
+        cand = f"{cur} {word}" if cur else word
+        if c.stringWidth(cand, font, size) <= max_w:
+            cur = cand
+            continue
+        if cur:
+            lines.append(cur)
+        while len(word) > 1 and c.stringWidth(word, font, size) > max_w:
+            k = len(word) - 1
+            while k > 1 and c.stringWidth(word[:k], font, size) > max_w:
+                k -= 1
+            lines.append(word[:k])
+            word = word[k:]
+        cur = word
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def draw_decklist_card(c, rect, info):
+    """Draw the decklist card (65x95 mm) at rect=(x, y, w, h): colored border
+    (mono = solid color, 2 colors = left/right split with a blend band in the
+    middle, 3+ = gold), white inner panel with the filigrane symbol, then the
+    title, deck and sideboard in dark gold / charcoal."""
+    x, y, w, h = rect
+    colors = info["colors"]
+    r = 2.5 * mm
+    path = c.beginPath()
+    path.roundRect(x, y, w, h, r)
+    c.saveState()
+    c.clipPath(path, stroke=0, fill=0)
+    if len(colors) == 2:
+        c1, c2 = MANA_COLORS[colors[0]], MANA_COLORS[colors[1]]
+        c.setFillColorRGB(*c1)
+        c.rect(x, y, w / 2 + 0.5, h, stroke=0, fill=1)
+        c.setFillColorRGB(*c2)
+        c.rect(x + w / 2, y, w / 2 + 0.5, h, stroke=0, fill=1)
+        band, n = 10.0 * mm, 48          # blend in the middle
+        for i in range(n):
+            t = i / (n - 1)
+            c.setFillColorRGB(*_lerp(c1, c2, t))
+            c.rect(x + w / 2 - band / 2 + t * band, y, band / n + 0.6, h,
+                   stroke=0, fill=1)
+    else:
+        col = MANA_COLORS[colors[0]] if len(colors) == 1 else GOLD
+        c.setFillColorRGB(*col)
+        c.rect(x, y, w, h, stroke=0, fill=1)
+    c.restoreState()
+    c.setStrokeColorRGB(0.05, 0.05, 0.05)
+    c.setLineWidth(0.7)
+    c.roundRect(x, y, w, h, r, stroke=1, fill=0)
+
+    b = 4.0 * mm                         # border width
+    px, py, pw, ph = x + b, y + b, w - 2 * b, h - 2 * b
+    c.setFillColorRGB(1, 1, 1)
+    c.roundRect(px, py, pw, ph, 1.5 * mm, stroke=1, fill=1)
+
+    pad = 3.0 * mm
+    ix, iy, iw, ih = px + pad, py + pad, pw - 2 * pad, ph - 2 * pad
+
+    sym = info.get("symbol")
+    if sym is not None:
+        s = min(iw, ih) * 0.70
+        c.drawImage(ImageReader(sym), ix + (iw - s) / 2, iy + (ih - s) / 2,
+                    width=s, height=s, mask="auto")
+
+    # title: shrunk to one line, wraps only if it cannot fit at min size
+    title = info.get("title") or "Deck"
+    tsize = 15.0
+    while tsize > 8 and c.stringWidth(title, "Helvetica-Bold", tsize) > iw:
+        tsize -= 0.5
+    title_lines = _wrap(c, title, "Helvetica-Bold", tsize, iw)
+    c.setFillColorRGB(0.55, 0.40, 0.08)
+    c.setFont("Helvetica-Bold", tsize)
+    tbase = iy + ih - tsize
+    for tl in title_lines:
+        c.drawCentredString(ix + iw / 2, tbase, tl)
+        tbase -= tsize * 1.15
+    rule_y = tbase + tsize * 1.15 - 3.5
+    c.setStrokeColorRGB(0.65, 0.60, 0.52)
+    c.setLineWidth(0.6)
+    c.line(ix, rule_y, ix + iw, rule_y)
+
+    # deck + sideboard in 1-2 columns; names wrap onto extra lines instead of
+    # being truncated, and the font shrinks until the wrapped lines fit
+    deck, sideboard = info.get("deck", []), info.get("sideboard", [])
+    ncols = 2 if len(deck) + len(sideboard) > 12 else 1
+    area_h = rule_y - 5 - iy
+    colw = iw / ncols
+
+    def wrap_entries(entries, fs):
+        out = []
+        for name, qty in entries:
+            q = str(qty)
+            qw = c.stringWidth(q, "Helvetica-Bold", fs)
+            out.append((q, qw, _wrap(c, name, "Helvetica", fs, colw - qw - 8)))
+        return out
+
+    def split_cols(wrapped):
+        """Deal entries into ncols columns, balancing wrapped line counts."""
+        cols = [[] for _ in range(ncols)]
+        heights = [0] * ncols
+        for e in wrapped:
+            j = min(range(ncols), key=lambda k: heights[k])
+            cols[j].append(e)
+            heights[j] += len(e[2])
+        return cols, max(heights, default=0)
+
+    fs = 8.0
+    while True:
+        lineh = fs * 1.30
+        deck_cols, deck_h = split_cols(wrap_entries(deck, fs))
+        sb_cols, sb_h = (split_cols(wrap_entries(sideboard, fs))
+                         if sideboard else ([], 0))
+        gap = 3 + fs * 0.9 + 2 + sb_h * lineh if sideboard else 0
+        if deck_h * lineh + gap + fs <= area_h or fs <= 5.0:
+            break
+        fs -= 0.25
+
+    def draw_entries(cols, top):
+        for j, col in enumerate(cols):
+            bx = ix + j * colw
+            cy = top
+            for q, qw, lines in col:
+                base = cy - fs * 0.75
+                c.setFillColorRGB(0.58, 0.43, 0.10)
+                c.setFont("Helvetica-Bold", fs)
+                c.drawString(bx, base, q)
+                c.setFillColorRGB(0.22, 0.20, 0.18)
+                c.setFont("Helvetica", fs)
+                for ln in lines:
+                    c.drawString(bx + qw + 4, base, ln)
+                    base -= lineh
+                cy -= len(lines) * lineh
+
+    draw_entries(deck_cols, rule_y - 5)
+
+    if sideboard:
+        sep_y = rule_y - 5 - deck_h * lineh - 3
+        c.setStrokeColorRGB(0.65, 0.62, 0.58)
+        c.setLineWidth(0.5)
+        c.line(ix, sep_y, ix + iw, sep_y)
+        c.setFillColorRGB(0.50, 0.47, 0.42)
+        c.setFont("Helvetica-BoldOblique", fs * 0.85)
+        c.drawString(ix, sep_y - fs * 0.9, "Sideboard")
+        draw_entries(sb_cols, sep_y - fs * 0.9 - 2)
 
 
 def build_entries(deck, args):
@@ -160,14 +488,18 @@ def flatten(img):
 
 
 def build_pdf(entries, out_path, page_name, gap_mm, guides, backs=False, back_path=None,
-              x_offset_mm=0.0, y_offset_mm=0.0):
+              x_offset_mm=0.0, y_offset_mm=0.0, decklist=None):
     """Write the print-ready PDF: 3x3 grid of exactly 63x88 mm cards per page,
     centered, with `gap_mm` between cards and optional cut guides. With
     `backs`, a card-back page is added after each front page, mirrored
     left-right so duplex "flip on long edge" puts each back exactly behind
     its front. `x_offset_mm` / `y_offset_mm` shift content: with `backs`, only
     the back pages (to compensate imperfect double-sided printing); without
-    `backs`, all pages. Returns (front_pages, total_pages)."""
+    `backs`, all pages. With `decklist`, the 65x95 mm decklist card takes the
+    first slot (top-left) of page 1, bottom-right aligned on it (overhanging
+    into the left/top margins only); with `backs`, its back (art of the deck's
+    first card, decklist["back"]) is at the mirrored slot of the first back
+    page. Returns (front_pages, total_pages)."""
     pw, ph = PAGE_SIZES[page_name]
     gap = gap_mm * mm
     x_off = x_offset_mm * mm
@@ -179,6 +511,18 @@ def build_pdf(entries, out_path, page_name, gap_mm, guides, backs=False, back_pa
                          f"{gap_mm} mm gap and offsets of {x_offset_mm} mm x / "
                          f"{y_offset_mm} mm y does not fit a {page_name} page")
     ox, oy = (pw - grid_w) / 2.0, (ph - grid_h) / 2.0
+    if decklist:
+        # the decklist card overhangs its slot by the full (DECKLIST - CARD)
+        # toward the page margins (left on the front's top-left slot, right on
+        # the back's mirrored top-right slot, top on both); the overhangs must
+        # stay on the paper given the offsets
+        over_x, over_y = DECKLIST_W - CARD_W, DECKLIST_H - CARD_H
+        if (ox - over_x + min(0.0, x_off) < 0
+                or ox + grid_w + over_x + max(0.0, x_off) > pw
+                or oy + grid_h + over_y + max(0.0, y_off) > ph):
+            raise SystemExit(f"error: the 65x95 mm decklist card overhanging its "
+                             f"slot does not fit a {page_name} page with offsets "
+                             f"of {x_offset_mm} mm x / {y_offset_mm} mm y")
     per_page = COLS * ROWS
 
     def slot_xy(col, row, dx=0.0, dy=0.0):   # top row first
@@ -204,13 +548,15 @@ def build_pdf(entries, out_path, page_name, gap_mm, guides, backs=False, back_pa
             # exact physical size: width/height in points, image DPI ignored
             c.drawImage(str(jpg), x, y, width=CARD_W, height=CARD_H)
 
-        def draw_guides(slots, dx=0.0, dy=0.0):
+        def draw_guides(slots, dx=0.0, dy=0.0, deck_rect=None):
             # corner cut marks only: at every corner of every occupied card a
             # cross whose arms are 4 mm long (2 mm on each side of the corner).
             # An arm extends to the paper edge when no card blocks that
             # direction; if a card further away blocks, the arm ends at that
             # card's edge. Drawn after the images so the marks stay visible
-            # over the white borders (gap=0).
+            # over the white borders (gap=0). deck_rect (the decklist card,
+            # bigger than its slot) gets crosses at its own corners, and no
+            # mark is drawn through its interior.
             c.setStrokeColorRGB(0.5, 0.5, 0.5)
             c.setLineWidth(0.25)
             occupied = set(slots)
@@ -221,6 +567,31 @@ def build_pdf(entries, out_path, page_name, gap_mm, guides, backs=False, back_pa
                 x, y = slot_xy(col, row, dx, dy)
                 corners.update(((x, y), (x + CARD_W, y),
                                 (x, y + CARD_H), (x + CARD_W, y + CARD_H)))
+            if deck_rect:
+                dx0, dy0, dw, dh = deck_rect
+                corners.update(((dx0, dy0), (dx0 + dw, dy0),
+                                (dx0, dy0 + dh), (dx0 + dw, dy0 + dh)))
+
+            def emit_h(cy, xa, xb):
+                # drop the part of a horizontal arm that crosses the
+                # decklist card's interior (its own edge marks are kept)
+                if deck_rect and dy0 < cy < dy0 + dh:
+                    if xa < dx0:
+                        c.line(xa, cy, min(xb, dx0), cy)
+                    if xb > dx0 + dw:
+                        c.line(max(xa, dx0 + dw), cy, xb, cy)
+                elif xb > xa:
+                    c.line(xa, cy, xb, cy)
+
+            def emit_v(cx, ya, yb):
+                if deck_rect and dx0 < cx < dx0 + dw:
+                    if ya < dy0:
+                        c.line(cx, ya, cx, min(yb, dy0))
+                    if yb > dy0 + dh:
+                        c.line(cx, max(ya, dy0 + dh), cx, yb)
+                elif yb > ya:
+                    c.line(cx, ya, cx, yb)
+
             for cx, cy in corners:
                 k = round((cx - ox - dx) / sx)      # vertical grid line, 0..COLS
                 m = round((cy - oy - dy) / sy)      # horizontal grid line, 0..ROWS
@@ -250,8 +621,8 @@ def build_pdf(entries, out_path, page_name, gap_mm, guides, backs=False, back_pa
                             return oy + (ROWS - 1 - r) * sy + dy
                     return 0.0 if direction < 0 else ph           # paper edge
 
-                c.line(h_end(-1), cy, h_end(1), cy)
-                c.line(cx, v_end(-1), cx, v_end(1))
+                emit_h(cy, h_end(-1), h_end(1))
+                emit_v(cx, v_end(-1), v_end(1))
 
         back_img = Image.open(back_path) if backs else None
         back_jpg = jpeg_of(back_img, "back") if backs else None
@@ -261,26 +632,62 @@ def build_pdf(entries, out_path, page_name, gap_mm, guides, backs=False, back_pa
         back_dx = x_off if backs else 0.0
         front_dy = 0.0 if backs else y_off
         back_dy = y_off if backs else 0.0
-        front_pages = (len(entries) + per_page - 1) // per_page
+        # the decklist card is just the first item: it takes slot (0, 0) of
+        # page 1. It is 65x95 mm on a 63x88 mm slot, so its bottom-right corner
+        # sits on the slot's and it overhangs into the left/top page margins
+        # only - never onto the neighboring cards.
+        items = ([("decklist", None)] if decklist else []) \
+            + [("card", e) for e in entries]
+        front_pages = (len(items) + per_page - 1) // per_page
         for p_idx in range(front_pages):
             if p_idx:
                 c.showPage()
+            page_items = items[p_idx * per_page:(p_idx + 1) * per_page]
             slots = []
-            for idx in range(p_idx * per_page, min((p_idx + 1) * per_page, len(entries))):
-                col, row = (idx % per_page) % COLS, (idx % per_page) // COLS
+            deck_rect = None
+            for i, (kind, payload) in enumerate(page_items):
+                col, row = i % COLS, i // COLS
                 slots.append((col, row))
-                draw_card(jpeg_of(entries[idx][1], "card"), col, row, front_dx, front_dy)
+                if kind == "decklist":
+                    x, y = slot_xy(col, row, front_dx, front_dy)
+                    deck_rect = (x + CARD_W - DECKLIST_W, y,
+                                 DECKLIST_W, DECKLIST_H)
+                    draw_decklist_card(c, deck_rect, decklist)
+                else:
+                    draw_card(jpeg_of(payload[1], "card"), col, row,
+                              front_dx, front_dy)
             if guides:
-                draw_guides(slots, front_dx, front_dy)
+                draw_guides(slots, front_dx, front_dy, deck_rect)
             if backs:
                 # duplex "flip on long edge" mirrors the sheet left-right, so the
                 # back of the front card at (col, row) goes to (COLS-1-col, row)
                 c.showPage()
                 back_slots = [(COLS - 1 - col, row) for col, row in slots]
-                for col, row in back_slots:
-                    draw_card(back_jpg, col, row, back_dx, back_dy)
+                back_deck_rect = None
+                for (bcol, brow), (kind, payload) in zip(back_slots, page_items):
+                    if kind == "decklist":
+                        x, y = slot_xy(bcol, brow, back_dx, back_dy)
+                        # top-right slot: overhang into the right/top margins
+                        back_deck_rect = (x, y, DECKLIST_W, DECKLIST_H)
+                        art = decklist.get("back")
+                        if art is not None:
+                            # mirrored, so the art reads correctly once the sheet
+                            # is flipped on its long edge for duplex printing
+                            c.saveState()
+                            c.translate(back_deck_rect[0] + DECKLIST_W,
+                                        back_deck_rect[1])
+                            c.scale(-1, 1)
+                            c.drawImage(ImageReader(art), 0, 0,
+                                        DECKLIST_W, DECKLIST_H, mask="auto")
+                            c.restoreState()
+                        else:
+                            c.drawImage(str(back_jpg), back_deck_rect[0],
+                                        back_deck_rect[1],
+                                        width=DECKLIST_W, height=DECKLIST_H)
+                    else:
+                        draw_card(back_jpg, bcol, brow, back_dx, back_dy)
                 if guides:
-                    draw_guides(back_slots, back_dx, back_dy)
+                    draw_guides(back_slots, back_dx, back_dy, back_deck_rect)
         c.save()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -332,7 +739,7 @@ def main():
         default_out = src.with_suffix(".pdf")
     out = Path(args.output) if args.output else default_out
 
-    main_deck, sideboard, problems = parse_decklist(text)
+    main_deck, sideboard, problems, meta = parse_decklist(text)
     for line in problems:
         print(f"warning: unrecognized line skipped: {line!r}")
     deck = main_deck + ([] if args.no_sideboard else sideboard)
@@ -352,13 +759,37 @@ def main():
     entries, failures = build_entries(deck, args)
     if not entries:
         raise SystemExit("error: no card could be resolved - nothing to print")
+
+    # decklist card: title/colors from the About block, filigrane symbol from
+    # the colors, and with --backs the art of the first card as its back
+    colors = parse_colors(meta.get("colors") or "")
+    sym_name, slug, compose = decklist_symbol_spec(colors)
+    decklist = {
+        "title": meta.get("name") or out.stem,
+        "colors": colors,
+        "deck": main_deck,
+        "sideboard": [] if args.no_sideboard else sideboard,
+        "symbol": watermark(load_symbol(sym_name, slug, compose),
+                            recolor=(sym_name != "colorpie")),
+        "back": None,
+    }
+    if args.backs:
+        first_card = nb.card_by_name(deck[0][0])
+        decklist["back"] = decklist_back(first_card, args)
+        if decklist["back"] is None:
+            print("  warning: no art found for the first card - the decklist "
+                  "card's back falls back to the card back")
+    print(f"decklist card in the first slot of page 1: '{decklist['title']}' "
+          f"(colors {''.join(colors) or 'none'}, symbol {sym_name}, 65x95 mm)")
+
     front_pages, _ = build_pdf(entries, out, args.page, args.gap,
                                guides=not args.no_guides, backs=args.backs,
                                back_path=back_path, x_offset_mm=args.x_offset,
-                               y_offset_mm=args.y_offset)
-    print(f"done: {len(entries)} card image(s) on {front_pages} {args.page} front page(s)"
+                               y_offset_mm=args.y_offset, decklist=decklist)
+    print(f"done: {len(entries)} card image(s) + decklist card on {front_pages} "
+          f"{args.page} front page(s)"
           + (f" plus {front_pages} card-back page(s)" if args.backs else "")
-          + f" ({COLS}x{ROWS} per page, each exactly 63x88 mm) -> {out}")
+          + f" ({COLS}x{ROWS} cards per page, each exactly 63x88 mm) -> {out}")
     print("print at 100% scale ('actual size'), not 'fit to page' - "
           "then every card measures 63x88 mm")
     if args.backs:

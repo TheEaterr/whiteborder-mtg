@@ -2,6 +2,7 @@ __pycache__
 .direnv/*
 ref_masks/
 card_cache/
+/symbol_cache/
 /test_cards_negated/
 /result
 /decklists

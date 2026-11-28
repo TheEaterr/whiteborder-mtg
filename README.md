@@ -34,6 +34,8 @@ that reference and stored as a grayscale **mask**, cached on disk:
   - `name_<key>.json` — deck-list name → resolved printing (a repeat run of the
     same deck resolves every card with no Scryfall request)
   - `unl_<key>.json` — oracle id → Alpha→Unlimited decision
+  - `rel_<key>.json` — all_parts token/emblem URI → resolved related card
+- `symbol_cache/` — rasterized decklist filigrane symbols (git-ignored)
 
   HTTP requests are additionally paced ~100 ms apart so a full deck does not
   trip Scryfall's rate limit; 429 responses still pause and retry.
@@ -84,7 +86,8 @@ rate-limit response from Scryfall pauses for a few seconds before retrying.
 
 ## Setup
 
-The nix flake provides everything (pillow, numpy, reportlab):
+The nix flake provides everything (pillow, numpy, reportlab, cairosvg for the
+decklist symbols):
 
 ```sh
 nix develop --command negate-border --help     # enter the dev shell
@@ -126,6 +129,10 @@ cat decklist.txt | deck_to_pdf.py -         # read the deck list from stdin
 Deck list format (Magic Arena export):
 
 ```
+About
+Name My Deck
+Colors WR
+
 Deck
 4 Lightning Bolt
 1 Valki, God of Lies // Tibalt, Cosmic Impostor
@@ -133,6 +140,9 @@ Deck
 Sideboard
 2 Negate
 ```
+
+(The `About` block's `Name` / `Colors` feed the decklist card; without them the
+output file's name is used as the title and the border is gold.)
 
 - Each name is resolved on Scryfall (paper, black border, non-promo, oldest
   printing) and negated like `negate_border.py` does.
@@ -153,11 +163,35 @@ Sideboard
   vertically relative to the front pages (positive = right / up) to compensate
   for imperfect double-sided printing; without `--backs` they shift all pages.
 
+**Decklist card (first slot of page 1):** the top-left slot of the first page is
+a 65 x 95 mm decklist card, slightly bigger than the cards: it is aligned on
+the slot's inner corner (bottom-right on the front page, mirrored bottom-left
+on the back page), so it overhangs into the page margins only and never
+overlaps the other cards (the trimline crosses follow its own corners). The
+deck list's `About` block gives its title (`Name`) and colors (`Colors`):
+
+- border: one color = solid mana color of that color; two colors = left half /
+  right half of the two colors with a blend in the middle; three or more =
+  gold.
+- white inner panel with dark gold / charcoal text and a background filigrane:
+  mana symbol (mono), Ravnica guild symbol (two colors), wedge/clan or shard
+  symbol (three colors), five-color ring (4+). Symbols are SVG files from the
+  [mana](https://github.com/andrewgioia/mana) project, rasterized once and
+  cached in `symbol_cache/` (git-ignored); shard symbols (which have no
+  standalone SVG) are composed from their three mana symbols in a triangle.
+- content: the title, the deck, and the sideboard. Long card names wrap onto
+  the next line (never truncated); entries flow into 1-2 columns and the font
+  shrinks until everything fits the card.
+- with `--backs`, the back of the decklist card (at the mirrored top-right
+  slot of the first back page) is the art (borderless `art_crop` scan) of the
+  deck's first card, cover-cropped to the card and mirrored so it reads
+  correctly after the duplex flip.
+
 **Scale:** a real Magic card is 63 x 88 mm. Every image is placed at exactly
 that size in the PDF (in points, 63 mm = 178.5827 pt), in a centered 3x3 grid
 per page, regardless of the source image's resolution/DPI. Print at 100%
 scale ("actual size", NOT "fit to page") and each card measures exactly
-63 x 88 mm.
+63 x 88 mm (the decklist card 65 x 95 mm).
 
 ### Testing utilities
 
