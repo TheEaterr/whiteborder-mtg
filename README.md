@@ -13,7 +13,6 @@ the Scryfall API.
 | `deck_to_pdf.py` (`deck-to-pdf`) | Turns a deck list (Magic Arena export format) into a print-ready PDF of white-bordered cards |
 | `run_test_cards.sh` | Runs `negate_border.py` on every link in `test_cards.txt`, output in `test_cards_negated/` |
 | `diff_masks.sh` | Diffs the file names of `ref_masks/` vs `ref_masks_clean/` |
-| `card_artist.py` | Prints the illustrator of cached cards from `card_cache/` (no Scryfall request) |
 
 ## How the negation works
 
@@ -209,8 +208,6 @@ scale ("actual size", NOT "fit to page") and each card measures exactly
 ./run_test_cards.sh                 # negate every link in test_cards.txt
 ./diff_masks.sh                     # file-name diff of ref_masks/ vs ref_masks_clean/
 ./diff_masks.sh dirA dirB           # any two directories
-./card_artist.py "Lightning Bolt"   # illustrator from card_cache/, no network
-./card_artist.py --all              # every cached name resolution
 ```
 
 ## Adding a manual reference mask

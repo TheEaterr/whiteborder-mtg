@@ -135,6 +135,7 @@ def load_cached_face(png_url, args):
     p, j = card_cache_files(png_url, args)
     if not p.is_file():
         return None
+    print(f"  using cached face {p}")
     img = Image.open(p)
     img.load()
     stats = json.loads(j.read_text()) if j.is_file() else None
@@ -175,6 +176,7 @@ def related_card(part):
     uri = part.get("uri") or ""
     cf = related_cache_file(uri)
     if cf.is_file():
+        print(f"  using cached related card {cf}")
         return json.loads(cf.read_text())
     card = get_card(uri)
     CARD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -513,6 +515,7 @@ def alpha_unlimited_printing(card):
     key = card.get("oracle_id") or card.get("id") or ""
     cf = unlimited_cache_file(key)
     if cf.is_file():
+        print(f"  using cached unlimited decision {cf}")
         return json.loads(cf.read_text())
     prints = all_printings(card, common=False)
     unl = None
@@ -531,6 +534,7 @@ def card_by_name(name):
     may be None (name not found)."""
     cf = name_cache_file(name)
     if cf.is_file():
+        print(f"  using cached card resolution {cf}")
         return json.loads(cf.read_text())
     card = _resolve_card_by_name(name)
     CARD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -1189,6 +1193,7 @@ def reference_mask(key, card, face, args):
     Returns (mask float HxW or None, source description)."""
     path = cached_mask_path(key)
     if path is not None:
+        print(f"  using cached mask {path}")
         m = np.asarray(Image.open(path).convert("L"), dtype=np.float32) / 255.0
         return m, f"cached {path}"
 
