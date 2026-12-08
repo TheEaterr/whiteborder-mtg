@@ -37,23 +37,26 @@ fronts, page 2 = their backs, ...), so each page pair shares one sheet.
 --x-offset MM / --y-offset MM shift the back pages horizontally / vertically
 relative to the fronts to compensate for imperfect double-sided printing.
 
-The first slot (top-left) of page 1 is always a decklist card (65 x 95 mm,
-slightly bigger than the cards: its bottom-right corner sits on the slot's,
+Several deck lists can be given at once: they are combined into ONE PDF, with
+all card images packed with no gaps, and each deck list gets a decklist card on
+the top-left slot of its own page (pages 1..N). A decklist card is 65 x 95 mm
+(slightly bigger than the cards: its bottom-right corner sits on the slot's,
 so it overhangs into the left/top page margins only and never overlaps the
-other cards; the trimline crosses follow its own corners): its border takes the
+other cards; the trimline crosses follow its own corners). Its border takes the
 deck's colors from the deck list's "Colors" field - one color = solid border
 of that color, two colors = left/right split with a blend in the middle, three
 or more = gold. Its background carries a filigrane of the mana symbol (mono),
 Ravnica guild symbol (two colors), wedge/clan or shard symbol (three colors)
 or the five-color ring (4+), on a white panel listing the deck title, the
 deck and the sideboard in dark gold / charcoal text. With --backs, the back of
-the decklist card (at the mirrored slot of the first back page) is the art
-(no border) of the first card of the deck.
+each decklist card (at the mirrored slot of its back page) is the art (no
+border) of the first card of that deck.
 
 Usage:
-    deck_to_pdf.py DECKLIST [-o out.pdf] [--page a4|letter] [--gap MM] [--backs]
-                                 [--x-offset MM] [--y-offset MM] [--related]
-    deck_to_pdf.py -                        # read the deck list from stdin
+    deck_to_pdf.py DECKLIST [DECKLIST ...] [-o out.pdf] [--page a4|letter]
+                                 [--gap MM] [--backs] [--x-offset MM]
+                                 [--y-offset MM] [--related]
+    deck_to_pdf.py -                        # read one deck list from stdin
 
 Requires pillow + numpy + reportlab (provided by the flake devShell:
 nix develop --command python3 deck_to_pdf.py deck.txt -o deck.pdf)
@@ -140,10 +143,10 @@ def parse_decklist(text):
 
 
 # ------------------------------------------------------------ decklist card
-# mana colors (RGB 0..1) used for the decklist border
+# mana colors (RGB 0..1) used for the decklist border; C = colorless (gray)
 MANA_COLORS = {"W": (0.95, 0.93, 0.84), "U": (0.10, 0.46, 0.72),
                "B": (0.09, 0.08, 0.08), "R": (0.82, 0.14, 0.17),
-               "G": (0.05, 0.45, 0.25)}
+               "G": (0.05, 0.45, 0.25), "C": (0.62, 0.62, 0.64)}
 GOLD = (0.79, 0.62, 0.16)
 # two-color pair -> Ravnica guild, three-color set -> wedge (clan) or shard
 # (keys are the colors sorted alphabetically, like the lookup builds them)
@@ -154,7 +157,7 @@ CLAN_OF = {"BGW": "abzan", "RUW": "jeskai", "BGU": "sultai", "BRW": "mardu",
            "GRU": "temur"}
 SHARD_OF = {"BUW": "esper", "GUW": "bant", "BRU": "grixis", "BGR": "jund",
             "GRW": "naya"}
-MANA_SLUG = {"W": "w", "U": "u", "B": "b", "R": "r", "G": "g"}
+MANA_SLUG = {"W": "w", "U": "u", "B": "b", "R": "r", "G": "g", "C": "c"}
 # mana / guild / clan / colorpie symbols, all from the same source so the
 # filigrane style is consistent; shards have no standalone SVG anywhere, so
 # they are composed from their three mana symbols in a triangle
@@ -166,20 +169,23 @@ SYMBOL_CACHE_DIR = (_SCRIPT_DIR / "symbol_cache" if os.access(_SCRIPT_DIR, os.W_
 
 
 def parse_colors(s):
-    """The deck's colors from the deck list's Colors field, in written order."""
-    return [c for c in re.findall(r"[WUBRG]", (s or "").upper())]
+    """The deck's colors from the deck list's Colors field, in written order
+    (C = colorless)."""
+    return [c for c in re.findall(r"[WUBRGC]", (s or "").upper())]
 
 
 def decklist_symbol_spec(colors):
     """(cache name, svg slug or None, colors to compose) for the deck's
-    colors: mana symbol (1 color), guild (2), clan/wedge or shard triangle
-    (3), five-color ring (4+)."""
+    colors: mana symbol (1 color, C = the colorless symbol), guild (2),
+    clan/wedge or shard triangle (3), five-color ring (4+ or any mix with C,
+    which has no guild/clan)."""
     if len(colors) == 1:
         return "mana_" + colors[0], MANA_SLUG[colors[0]], None
     if len(colors) == 2:
         key = "".join(sorted(colors))
-        return "guild_" + GUILD_OF[key], "guild-" + GUILD_OF[key], None
-    if len(colors) == 3:
+        if key in GUILD_OF:
+            return "guild_" + GUILD_OF[key], "guild-" + GUILD_OF[key], None
+    elif len(colors) == 3:
         key = "".join(sorted(colors))
         if key in CLAN_OF:
             return "clan_" + CLAN_OF[key], "clan-" + CLAN_OF[key], None
@@ -488,18 +494,19 @@ def flatten(img):
 
 
 def build_pdf(entries, out_path, page_name, gap_mm, guides, backs=False, back_path=None,
-              x_offset_mm=0.0, y_offset_mm=0.0, decklist=None):
+              x_offset_mm=0.0, y_offset_mm=0.0, decklists=None):
     """Write the print-ready PDF: 3x3 grid of exactly 63x88 mm cards per page,
     centered, with `gap_mm` between cards and optional cut guides. With
     `backs`, a card-back page is added after each front page, mirrored
     left-right so duplex "flip on long edge" puts each back exactly behind
     its front. `x_offset_mm` / `y_offset_mm` shift content: with `backs`, only
     the back pages (to compensate imperfect double-sided printing); without
-    `backs`, all pages. With `decklist`, the 65x95 mm decklist card takes the
-    first slot (top-left) of page 1, bottom-right aligned on it (overhanging
-    into the left/top margins only); with `backs`, its back (art of the deck's
-    first card, decklist["back"]) is at the mirrored slot of the first back
-    page. Returns (front_pages, total_pages)."""
+    `backs`, all pages. `decklists` is a list of decklist-card info dicts:
+    decklists[i] takes the first slot (top-left) of page i+1, bottom-right
+    aligned on it (overhanging into the left/top margins only); with `backs`,
+    its back (art of that deck's first card, decklist["back"]) is at the
+    mirrored slot of back page i+1. Cards are packed after them with no gaps.
+    Returns (front_pages, total_pages)."""
     pw, ph = PAGE_SIZES[page_name]
     gap = gap_mm * mm
     x_off = x_offset_mm * mm
@@ -511,7 +518,7 @@ def build_pdf(entries, out_path, page_name, gap_mm, guides, backs=False, back_pa
                          f"{gap_mm} mm gap and offsets of {x_offset_mm} mm x / "
                          f"{y_offset_mm} mm y does not fit a {page_name} page")
     ox, oy = (pw - grid_w) / 2.0, (ph - grid_h) / 2.0
-    if decklist:
+    if decklists:
         # the decklist card overhangs its slot by the full (DECKLIST - CARD)
         # toward the page margins (left on the front's top-left slot, right on
         # the back's mirrored top-right slot, top on both); the overhangs must
@@ -632,12 +639,19 @@ def build_pdf(entries, out_path, page_name, gap_mm, guides, backs=False, back_pa
         back_dx = x_off if backs else 0.0
         front_dy = 0.0 if backs else y_off
         back_dy = y_off if backs else 0.0
-        # the decklist card is just the first item: it takes slot (0, 0) of
-        # page 1. It is 65x95 mm on a 63x88 mm slot, so its bottom-right corner
-        # sits on the slot's and it overhangs into the left/top page margins
-        # only - never onto the neighboring cards.
-        items = ([("decklist", None)] if decklist else []) \
-            + [("card", e) for e in entries]
+        # decklist cards take slot (0, 0) of the first len(decklists) pages.
+        # They are 65x95 mm on a 63x88 mm slot, bottom-right aligned on it, so
+        # they overhang into the left/top page margins only - never onto the
+        # neighboring cards. All card images are packed after them, no gaps.
+        items = [None] * (len(decklists or []) * per_page)
+        for p_i, d in enumerate(decklists or []):
+            items[p_i * per_page] = ("decklist", d)
+        ei = 0
+        for i in range(len(items)):
+            if items[i] is None and ei < len(entries):
+                items[i] = ("card", entries[ei])
+                ei += 1
+        items.extend(("card", e) for e in entries[ei:])
         front_pages = (len(items) + per_page - 1) // per_page
         for p_idx in range(front_pages):
             if p_idx:
@@ -645,14 +659,17 @@ def build_pdf(entries, out_path, page_name, gap_mm, guides, backs=False, back_pa
             page_items = items[p_idx * per_page:(p_idx + 1) * per_page]
             slots = []
             deck_rect = None
-            for i, (kind, payload) in enumerate(page_items):
+            for i, item in enumerate(page_items):
+                if item is None:
+                    continue
                 col, row = i % COLS, i // COLS
                 slots.append((col, row))
+                kind, payload = item
                 if kind == "decklist":
                     x, y = slot_xy(col, row, front_dx, front_dy)
                     deck_rect = (x + CARD_W - DECKLIST_W, y,
                                  DECKLIST_W, DECKLIST_H)
-                    draw_decklist_card(c, deck_rect, decklist)
+                    draw_decklist_card(c, deck_rect, payload)
                 else:
                     draw_card(jpeg_of(payload[1], "card"), col, row,
                               front_dx, front_dy)
@@ -662,14 +679,18 @@ def build_pdf(entries, out_path, page_name, gap_mm, guides, backs=False, back_pa
                 # duplex "flip on long edge" mirrors the sheet left-right, so the
                 # back of the front card at (col, row) goes to (COLS-1-col, row)
                 c.showPage()
-                back_slots = [(COLS - 1 - col, row) for col, row in slots]
                 back_deck_rect = None
-                for (bcol, brow), (kind, payload) in zip(back_slots, page_items):
+                for i, item in enumerate(page_items):
+                    if item is None:
+                        continue
+                    col, row = i % COLS, i // COLS
+                    bcol, brow = COLS - 1 - col, row
+                    kind, payload = item
                     if kind == "decklist":
                         x, y = slot_xy(bcol, brow, back_dx, back_dy)
                         # top-right slot: overhang into the right/top margins
                         back_deck_rect = (x, y, DECKLIST_W, DECKLIST_H)
-                        art = decklist.get("back")
+                        art = payload.get("back")
                         if art is not None:
                             # mirrored, so the art reads correctly once the sheet
                             # is flipped on its long edge for duplex printing
@@ -687,7 +708,8 @@ def build_pdf(entries, out_path, page_name, gap_mm, guides, backs=False, back_pa
                     else:
                         draw_card(back_jpg, bcol, brow, back_dx, back_dy)
                 if guides:
-                    draw_guides(back_slots, back_dx, back_dy, back_deck_rect)
+                    draw_guides([(COLS - 1 - c, r) for c, r in slots],
+                                back_dx, back_dy, back_deck_rect)
         c.save()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -698,10 +720,14 @@ def main():
     p = argparse.ArgumentParser(
         prog="deck-to-pdf",
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("decklist",
-                   help="deck list file in the Magic Arena export format, or '-' for stdin")
+    p.add_argument("decklists", nargs="+", metavar="DECKLIST",
+                   help="deck list file(s) in the Magic Arena export format ('-' for "
+                        "stdin). Several files are combined into ONE PDF, packed with "
+                        "no gaps; each gets its decklist card on the top-left slot of "
+                        "its own page (pages 1..N)")
     p.add_argument("-o", "--output",
-                   help="output PDF (default: <decklist>.pdf, or deck.pdf for stdin)")
+                   help="output PDF (default: <decklist>.pdf for a single input file, "
+                        "deck.pdf otherwise)")
     p.add_argument("--page", choices=sorted(PAGE_SIZES), default="a4",
                    help="paper size of the PDF pages (default: a4)")
     p.add_argument("--gap", type=float, default=0.0,
@@ -728,26 +754,12 @@ def main():
     nb.add_detection_args(p)
     args = p.parse_args()
 
-    if args.decklist == "-":
-        text = sys.stdin.read()
-        default_out = Path("deck.pdf")
+    if args.output:
+        out = Path(args.output)
+    elif len(args.decklists) == 1 and args.decklists[0] != "-":
+        out = Path(args.decklists[0]).with_suffix(".pdf")
     else:
-        src = Path(args.decklist)
-        if not src.is_file():
-            raise SystemExit(f"error: no such file: {src}")
-        text = src.read_text(encoding="utf-8")
-        default_out = src.with_suffix(".pdf")
-    out = Path(args.output) if args.output else default_out
-
-    main_deck, sideboard, problems, meta = parse_decklist(text)
-    for line in problems:
-        print(f"warning: unrecognized line skipped: {line!r}")
-    deck = main_deck + ([] if args.no_sideboard else sideboard)
-    if not deck:
-        raise SystemExit("error: no cards found in the deck list")
-    total = sum(q for _, q in deck)
-    print(f"{len(deck)} unique card(s), {total} card(s) in the list"
-          + ("" if args.no_sideboard else f" ({sum(q for _, q in sideboard)} in the sideboard)"))
+        out = Path("deck.pdf")
 
     back_path = None
     if args.backs:
@@ -756,38 +768,64 @@ def main():
             raise SystemExit(f"error: --backs needs back.png next to the script "
                              f"(not found: {back_path})")
 
-    entries, failures = build_entries(deck, args)
+    entries, failures, decklists = [], [], []
+    for src_arg in args.decklists:
+        if src_arg == "-":
+            text = sys.stdin.read()
+            title_default = out.stem
+        else:
+            src = Path(src_arg)
+            if not src.is_file():
+                raise SystemExit(f"error: no such file: {src}")
+            text = src.read_text(encoding="utf-8")
+            title_default = src.stem
+        main_deck, sideboard, problems, meta = parse_decklist(text)
+        for line in problems:
+            print(f"warning: {src_arg}: unrecognized line skipped: {line!r}")
+        deck = main_deck + ([] if args.no_sideboard else sideboard)
+        if not deck:
+            raise SystemExit(f"error: no cards found in {src_arg}")
+        total = sum(q for _, q in deck)
+        print(f"{src_arg}: {len(deck)} unique card(s), {total} card(s) in the list"
+              + ("" if args.no_sideboard
+                 else f" ({sum(q for _, q in sideboard)} in the sideboard)"))
+
+        deck_entries, deck_failures = build_entries(deck, args)
+        entries.extend(deck_entries)
+        failures.extend(deck_failures)
+
+        # decklist card: title/colors from the About block, filigrane symbol
+        # from the colors, and with --backs the art of the first card as its back
+        colors = parse_colors(meta.get("colors") or "")
+        sym_name, slug, compose = decklist_symbol_spec(colors)
+        dl = {
+            "title": meta.get("name") or title_default,
+            "colors": colors,
+            "deck": main_deck,
+            "sideboard": [] if args.no_sideboard else sideboard,
+            "symbol": watermark(load_symbol(sym_name, slug, compose),
+                                recolor=(sym_name != "colorpie")),
+            "back": None,
+        }
+        if args.backs:
+            first_card = nb.card_by_name(deck[0][0])
+            dl["back"] = decklist_back(first_card, args)
+            if dl["back"] is None:
+                print(f"  warning: {src_arg}: no art found for the first card - the "
+                      "decklist card's back falls back to the card back")
+        decklists.append(dl)
+        print(f"decklist card in the first slot of page {len(decklists)}: "
+              f"'{dl['title']}' (colors {''.join(colors) or 'none'}, "
+              f"symbol {sym_name}, 65x95 mm)")
     if not entries:
         raise SystemExit("error: no card could be resolved - nothing to print")
-
-    # decklist card: title/colors from the About block, filigrane symbol from
-    # the colors, and with --backs the art of the first card as its back
-    colors = parse_colors(meta.get("colors") or "")
-    sym_name, slug, compose = decklist_symbol_spec(colors)
-    decklist = {
-        "title": meta.get("name") or out.stem,
-        "colors": colors,
-        "deck": main_deck,
-        "sideboard": [] if args.no_sideboard else sideboard,
-        "symbol": watermark(load_symbol(sym_name, slug, compose),
-                            recolor=(sym_name != "colorpie")),
-        "back": None,
-    }
-    if args.backs:
-        first_card = nb.card_by_name(deck[0][0])
-        decklist["back"] = decklist_back(first_card, args)
-        if decklist["back"] is None:
-            print("  warning: no art found for the first card - the decklist "
-                  "card's back falls back to the card back")
-    print(f"decklist card in the first slot of page 1: '{decklist['title']}' "
-          f"(colors {''.join(colors) or 'none'}, symbol {sym_name}, 65x95 mm)")
 
     front_pages, _ = build_pdf(entries, out, args.page, args.gap,
                                guides=not args.no_guides, backs=args.backs,
                                back_path=back_path, x_offset_mm=args.x_offset,
-                               y_offset_mm=args.y_offset, decklist=decklist)
-    print(f"done: {len(entries)} card image(s) + decklist card on {front_pages} "
-          f"{args.page} front page(s)"
+                               y_offset_mm=args.y_offset, decklists=decklists)
+    print(f"done: {len(entries)} card image(s) + {len(decklists)} decklist card(s) "
+          f"on {front_pages} {args.page} front page(s)"
           + (f" plus {front_pages} card-back page(s)" if args.backs else "")
           + f" ({COLS}x{ROWS} cards per page, each exactly 63x88 mm) -> {out}")
     print("print at 100% scale ('actual size'), not 'fit to page' - "

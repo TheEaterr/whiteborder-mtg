@@ -13,6 +13,7 @@ the Scryfall API.
 | `deck_to_pdf.py` (`deck-to-pdf`) | Turns a deck list (Magic Arena export format) into a print-ready PDF of white-bordered cards |
 | `run_test_cards.sh` | Runs `negate_border.py` on every link in `test_cards.txt`, output in `test_cards_negated/` |
 | `diff_masks.sh` | Diffs the file names of `ref_masks/` vs `ref_masks_clean/` |
+| `card_artist.py` | Prints the illustrator of cached cards from `card_cache/` (no Scryfall request) |
 
 ## How the negation works
 
@@ -123,8 +124,13 @@ negate_border.py <url>                      # default output: <card>_negated.png
 
 ```sh
 deck_to_pdf.py decklist.txt -o deck.pdf
+deck_to_pdf.py deck1.txt deck2.txt deck3.txt -o all.pdf   # combine several decks
 cat decklist.txt | deck_to_pdf.py -         # read the deck list from stdin
 ```
+
+With several input deck lists, all cards are combined into ONE PDF, packed with
+no gaps (9 per page, last page partial), and each deck list gets its decklist
+card on the top-left slot of its own page (pages 1..N).
 
 Deck list format (Magic Arena export):
 
@@ -142,7 +148,10 @@ Sideboard
 ```
 
 (The `About` block's `Name` / `Colors` feed the decklist card; without them the
-output file's name is used as the title and the border is gold.)
+output file's name is used as the title and the border is gold. `C` =
+colorless: alone it gives a gray border and the colorless mana symbol, mixed
+with other colors there is no guild/clan so the filigrane is the five-color
+ring.)
 
 - Each name is resolved on Scryfall (paper, black border, non-promo, oldest
   printing) and negated like `negate_border.py` does.
@@ -163,12 +172,13 @@ output file's name is used as the title and the border is gold.)
   vertically relative to the front pages (positive = right / up) to compensate
   for imperfect double-sided printing; without `--backs` they shift all pages.
 
-**Decklist card (first slot of page 1):** the top-left slot of the first page is
-a 65 x 95 mm decklist card, slightly bigger than the cards: it is aligned on
-the slot's inner corner (bottom-right on the front page, mirrored bottom-left
-on the back page), so it overhangs into the page margins only and never
-overlaps the other cards (the trimline crosses follow its own corners). The
-deck list's `About` block gives its title (`Name`) and colors (`Colors`):
+**Decklist card (top-left slot of pages 1..N):** each input deck list gets a
+65 x 95 mm decklist card on the top-left slot of its own page, slightly bigger
+than the cards: it is aligned on the slot's inner corner (bottom-right on the
+front page, mirrored bottom-left on the back page), so it overhangs into the
+page margins only and never overlaps the other cards (the trimline crosses
+follow its own corners). The deck list's `About` block gives its title (`Name`)
+and colors (`Colors`):
 
 - border: one color = solid mana color of that color; two colors = left half /
   right half of the two colors with a blend in the middle; three or more =
@@ -182,8 +192,8 @@ deck list's `About` block gives its title (`Name`) and colors (`Colors`):
 - content: the title, the deck, and the sideboard. Long card names wrap onto
   the next line (never truncated); entries flow into 1-2 columns and the font
   shrinks until everything fits the card.
-- with `--backs`, the back of the decklist card (at the mirrored top-right
-  slot of the first back page) is the art (borderless `art_crop` scan) of the
+- with `--backs`, the back of each decklist card (at the mirrored top-right
+  slot of its back page) is the art (borderless `art_crop` scan) of that
   deck's first card, cover-cropped to the card and mirrored so it reads
   correctly after the duplex flip.
 
@@ -199,6 +209,8 @@ scale ("actual size", NOT "fit to page") and each card measures exactly
 ./run_test_cards.sh                 # negate every link in test_cards.txt
 ./diff_masks.sh                     # file-name diff of ref_masks/ vs ref_masks_clean/
 ./diff_masks.sh dirA dirB           # any two directories
+./card_artist.py "Lightning Bolt"   # illustrator from card_cache/, no network
+./card_artist.py --all              # every cached name resolution
 ```
 
 ## Adding a manual reference mask
